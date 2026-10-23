@@ -4,6 +4,7 @@ Displays a rough interface in a picture of the jukebox frontage. Includes clicka
 song names.
 """
 from math import ceil
+from requests.exceptions import ReadTimeout
 import subprocess
 from functools import partial
 from collections.abc import Callable
@@ -39,13 +40,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.chosen_num = ""
         self.button_list = self.buttons.findChildren(QtWidgets.QPushButton)
         self.song_labels = self.findChildren(QtWidgets.QLabel, QtCore.QRegularExpression("^song"))
-        self.timers = []
+        self.timers = QtCore.QObject()
         self.playing = False
         self.off = False
-        # Create Pages
-        num_songs = request("GET", f"https://api.spotify.com/v1/playlists/{PLAYLIST_ID}")["tracks"]["total"]
-        num_pages = ceil(num_songs/SONGS_PER_PAGE)
-        self.pages = [Page(PLAYLIST_ID, i) for i in range(num_pages)]
+        self.create_pages()
         self.active_page = 0
         self.pages[self.active_page].refresh()
         self.page_load()
@@ -54,6 +52,16 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         for button in self.button_list:
             button.clicked.connect(partial(self.button_click, button))
 
+    def create_pages(self):
+        """Create pages of songs.
+        """
+        try:    
+            num_songs = request("GET", f"https://api.spotify.com/v1/playlists/{PLAYLIST_ID}")["tracks"]["total"]
+        except ReadTimeout:
+            create_pages()
+        num_pages = ceil(num_songs/SONGS_PER_PAGE)
+        self.pages = [Page(PLAYLIST_ID, i) for i in range(num_pages)]
+    
     def page_load(self):
         """Loads and displays the currently-selected page.
         """
@@ -68,8 +76,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             # Set up the label's scrollbar
             scrollbar = label.parentWidget().parentWidget().parentWidget().horizontalScrollBar()
             scrollbar.hide()
-            if len(title) > 11:
-                scrollbar.setMaximum(label.width()-label.parentWidget().parentWidget().parentWidget().width())  # Calculate maximum value (as for some reason it doesn't report it properly)
+            scrollbar_width = label.width()-label.parentWidget().parentWidget().parentWidget().width()
+            if scrollbar_width > 0:
+                scrollbar.setMaximum(scrollbar_width)  # Set maximum value (for some reason it doesn't automatically set it properly)
                 self.stop_text_scroll(scrollbar)
 
     def text_reset(self):
@@ -78,7 +87,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         for label in self.song_labels:
             label.setText("")
 
-    def create_oneshot_timer(self, time : int, bind : Callable):
+    def create_oneshot_timer(self, time : int):
         """Creates a oneshot timer, links it to a callable and adds it to the list of timers.
 
         :param time: how long the timer should last
@@ -86,33 +95,42 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         :param bind: function to call when the timer is done
         :type bind: Callable
         """
-        timer = QtCore.QTimer()
+        timer = QtCore.QTimer(self.timers)
         timer.setInterval(time)
         timer.setSingleShot(True)
-        timer.timeout.connect(bind)
-        timer.start()
-        self.timers.append(timer)
+        return timer
 
-    def start_text_scroll(self, scrollbar : QtWidgets.QScrollBar):
+    def start_text_scroll(self, scrollbar : QtWidgets.QScrollBar, old_timer : QtCore.QTimer = None):
         """Starts scrolling the songnames of the labels.
 
         :param scrollbar: scrollbar attached to the label
         :type scrollbar: QtWidgets.QScrollBar
         """
+        if old_timer:
+            old_timer.setParent(None)
+            old_timer.deleteLater()
         scrollbar.setValue(scrollbar.value() + 20)
         if scrollbar.value() < scrollbar.maximum():
-            self.create_oneshot_timer(500, partial(self.start_text_scroll, scrollbar))
+            timer = self.create_oneshot_timer(500)
+            timer.timeout.connect(partial(self.start_text_scroll, scrollbar, timer))
         else:
-            self.create_oneshot_timer(3000, partial(self.stop_text_scroll, scrollbar))
+            timer = self.create_oneshot_timer(3000)
+            timer.timeout.connect(partial(self.stop_text_scroll, scrollbar, timer))
+        timer.start()
 
-    def stop_text_scroll(self, scrollbar : QtWidgets.QScrollBar):
+    def stop_text_scroll(self, scrollbar : QtWidgets.QScrollBar, old_timer : QtCore.QTimer = None):
         """Resets label scrolling before beginning scroll again after 3 seconds.
 
         :param scrollbar: scrollbar attached to the label
         :type scrollbar: QtWidgets.QScrollBar
         """
+        if old_timer:
+            old_timer.setParent(None)
+            old_timer.deleteLater()
         scrollbar.setValue(0)
-        self.create_oneshot_timer(3000, partial(self.start_text_scroll, scrollbar))
+        timer = self.create_oneshot_timer(3000)
+        timer.timeout.connect(partial(self.start_text_scroll, scrollbar, timer))
+        timer.start()
 
     # Clicked Buttons
     def button_click(self, button : QtWidgets.QPushButton):
@@ -144,6 +162,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     else:
                         request("PUT", "https://api.spotify.com/v1/me/player/play")
                         self.playing = True
+                elif chosen_track > len(self.pages[self.active_page].tracks):
+                    pass
                 else:
                     self.pages[self.active_page].tracks[chosen_track-1].play()
                     self.playing = True
@@ -153,21 +173,25 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.clear_timers()
             if "forward" in button.objectName():
                 self.active_page += 1
+                if self.active_page == len(self.pages):
+                    self.create_pages()
                 if self.active_page >= len(self.pages):
                     self.active_page = 0   
             else:
                 self.active_page -= 1
                 if self.active_page < 0:
+                    self.create_pages()
                     self.active_page = len(self.pages)-1
+                    self.page_load()
+                    return
             self.pages[self.active_page].refresh()
             self.page_load()
     
     def clear_timers(self):
         """Stops and destroys all currently-active timers.
         """
-        for timer in self.timers:
-            timer.stop()
-        self.timers = []
+        self.timers.deleteLater()
+        self.timers = QtCore.QObject()
     
     def gpio_press(self, button, _,_2):
         """Handles pressing of GPIO buttons.
