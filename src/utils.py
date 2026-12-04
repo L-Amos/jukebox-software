@@ -95,7 +95,7 @@ def request(request_type: str, url: str, secrets_file: str = "../src/secrets.jso
         except json.decoder.JSONDecodeError:
             return ''
         if 'error' in json_response.keys():
-            if json_response['error']['message'] == 'The access token expired':
+            if json_response['error']['message'] == 'Missing/invalid/expired access token':
                 secrets = get_new_token(secrets, secrets_file)
             else:
                 raise ConnectionAbortedError(json_response)
